@@ -1,0 +1,11 @@
+# Only the function code is uploaded to Cloud Functions.
+.gcloudignore
+.git
+.venv/
+__pycache__/
+*.pyc
+deploy.sh
+README.md
+scripts/
+sql/
+tests/
