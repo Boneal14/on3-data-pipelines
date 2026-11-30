@@ -2,3 +2,4 @@ functions-framework==3.8.2
 google-cloud-bigquery==3.27.0
 google-cloud-secret-manager==2.22.0
 requests==2.32.3
+tzdata==2024.2
