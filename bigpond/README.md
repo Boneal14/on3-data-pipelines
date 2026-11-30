@@ -15,6 +15,17 @@ Cloud Scheduler (America/Chicago)            Cloud Function gen2 `bigpond-loader
                        Cloud Logging ─▶ log-based alert ─▶ email (function error / zero rows / scheduler failure)
 ```
 
+## ⚠️ Two caveats before you use the data
+
+1. **Zone-level revenue (`daily_revenue_positions`) only starts on 2025-01-06.** Big Pond returns no `positions[]`
+   before that date. Revenue from 2024-09-04 to 2025-01-05 (~$173K gross) exists only at the show-day level in
+   `daily_revenue`, so zone breakdowns and "sum of zones = total" checks only work from 2025-01-06 on.
+2. **Big Pond refreshes only about a third of episodes each Saturday.** On 2026-11-28 only ~34% of episodes got a new
+   `last_synced_at`; older and low-activity episodes are refreshed every 1–5 weeks. In `v_episode_weekly_downloads`
+   an episode that was not refreshed shows `weekly_downloads = 0` with `was_refreshed = FALSE` (that 0 means
+   "not refreshed", not "no downloads"), and the next refresh carries all the downloads since. Totals over time are
+   correct; per-week numbers for older episodes are lumpy. Filter on `was_refreshed` when that matters.
+
 ## Contents
 
 | Path | What it is |
@@ -23,6 +34,7 @@ Cloud Scheduler (America/Chicago)            Cloud Function gen2 `bigpond-loader
 | `loader.py` | Transforms and BigQuery staging + MERGE logic |
 | `bigpond_client.py` | API client: Secret Manager key, paging, rate limiting, 429/5xx retries |
 | `sql/` | DDL for the dataset, tables and view. Idempotent; never drops data |
+| `sql/checks/daily_run_check.sql` | One-row health check: did this morning's runs load yesterday? |
 | `deploy.sh` | Creates service accounts and IAM, deploys the function, Scheduler jobs, alerting. Safe to re-run |
 | `scripts/invoke.sh` | Call the function once with your own gcloud identity |
 | `scripts/backfill.sh` | Find the earliest data / run a backfill to completion |
@@ -69,6 +81,17 @@ Keys are declared as `PRIMARY KEY ... NOT ENFORCED` and kept unique by the loade
 | `episode_snapshots` | `snapshot_date, episode_id` | Insert-only weekly snapshot |
 | `v_episode_weekly_downloads` (view) | | `downloads_total` minus the previous snapshot's (LAG over `snapshot_date` per `episode_id`) |
 
+`v_episode_weekly_downloads` columns beyond the snapshot fields:
+
+| Column | Meaning |
+|---|---|
+| `weekly_downloads` | `downloads_total - prev_downloads_total`. For an episode first seen in this snapshot and published after the previous weekly run: its whole `downloads_total`. Otherwise NULL on an episode's first snapshot. Negative values are kept. |
+| `prev_snapshot_date`, `days_since_prev_snapshot`, `prev_downloads_total` | From the episode's previous snapshot |
+| `is_first_snapshot` | No earlier snapshot for this episode |
+| `is_negative` | Big Pond revised the cumulative total down |
+| `last_synced_at`, `prev_last_synced_at` | When Big Pond last refreshed the episode, now and as of the previous snapshot |
+| `was_refreshed` | TRUE if Big Pond refreshed the episode since our previous snapshot; FALSE means `weekly_downloads` is 0 only because it wasn't refreshed; NULL on the first snapshot |
+
 Load pattern: rows → `_stg_<kind>_<run_id>` staging table (expires after 1 day, dropped at end of run)
 → MERGE inside a multi-statement transaction, filtered to the requested date window.
 
@@ -80,14 +103,12 @@ Load pattern: rows → `_stg_<kind>_<run_id>` staging table (expires after 1 day
 - **Revenue** already has each show's rev-share split applied (matches the dashboard). `net_revenue` ≈ 80% of `gross_revenue`.
 - **Zones** come back as `PRE_ROLL`, `MID_ROLL`, `POST_ROLL`. Per show-day, zone `gross_revenue` sums to the row's
   `gross_revenue` within ±$0.01 (rounding).
-- **Positions only exist from 2025-01-06.** Revenue from 2024-09-04 to 2025-01-05 ($173K gross) has no zone breakdown.
+- **Positions only exist from 2025-01-06** (see caveats at the top).
 - **History starts 2024-08-12** (downloads); first non-zero revenue is 2024-09-04.
 - **`fill_rate`** is a percentage (`sold / available × 100`), can exceed 100, and is 0 when there is no inventory.
 - **`downloads_percent`** meaning is undocumented; it is *not* each show's share of our total (sums to ~0.09/day). Stored as-is.
-- **Episode refresh is partial.** Big Pond does not refresh every episode each Saturday: on 2026-11-28 only ~34% of
-  episodes had a new `last_synced_at`; older/low-activity episodes are refreshed every 1–5 weeks. In the view, an
-  episode that was not refreshed shows 0 for that week and the next refresh carries the accumulated downloads.
-  Negative weeks (Big Pond revising a total down) are left visible (`is_negative`).
+- **Episode refresh is partial** (see caveats at the top). Negative weeks (Big Pond revising a total down) are left
+  visible (`is_negative`).
 
 ## Access and security
 
@@ -97,6 +118,13 @@ Load pattern: rows → `_stg_<kind>_<run_id>` staging table (expires after 1 day
 | `bigpond-scheduler@ga4-on3-media.iam.gserviceaccount.com` (Scheduler OIDC) | `roles/run.invoker` on `bigpond-loader` only |
 
 The function is not publicly invokable. The API key is never in code, env vars, or logs.
+
+**Temporary:** `user:brandon.oneal@on3.com` also has `roles/run.invoker` on the function, kept while the first week of
+scheduled runs is checked. `scripts/invoke.sh` and `scripts/backfill.sh` work without it for project Owners. To return
+to Scheduler-only invocation:
+```bash
+gcloud functions remove-invoker-policy-binding bigpond-loader --region us-central1 --project ga4-on3-media --member user:brandon.oneal@on3.com
+```
 
 ## Operations
 
@@ -131,6 +159,18 @@ bash bigpond/scripts/backfill.sh 2026-03-01 2026-03-31     # a specific range
 The script calls the function repeatedly (each call ≤ ~40 min of chunks) until `done`. If interrupted, rerun with the
 last printed `next_start`. Avoid 07:00 and 09:00 CT. A full backfill (2024-08-12 → 2026-11-29) took ~12 minutes and
 113 API requests.
+
+### Check this morning's runs
+After 09:15 CT, run `sql/checks/daily_run_check.sql` in the BigQuery console (or
+`bq query --project_id=ga4-on3-media --use_legacy_sql=false < bigpond/sql/checks/daily_run_check.sql`).
+It returns one row for yesterday: `status` (`OK` / `MISSING` / `STALE`), row counts, revenue and downloads totals,
+when it was loaded and by which run (`loaded_by`), and whether the 7-day window was reloaded today.
+When the 07:00 run already loaded yesterday, the 09:00 retry writes nothing; confirm it ran (and skipped) with:
+```bash
+gcloud scheduler jobs describe bigpond-daily-retry --location us-central1 --project ga4-on3-media --format='value(lastAttemptTime,status)'
+gcloud logging read 'resource.labels.service_name="bigpond-loader" AND jsonPayload.event=("retry_skipped" OR "retry_running" OR "run_failed")' \
+  --project ga4-on3-media --freshness 1d --format 'value(timestamp,jsonPayload.message)'
+```
 
 ### Run a job now / reload one day
 ```bash

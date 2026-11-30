@@ -16,6 +16,7 @@ s AS (
     e.*,
     LAG(e.snapshot_date)   OVER w AS prev_snapshot_date,
     LAG(e.downloads_total) OVER w AS prev_downloads_total,
+    LAG(e.last_synced_at)  OVER w AS prev_last_synced_at,
     r.prev_run_date
   FROM `ga4-on3-media.bigpond.episode_snapshots` AS e
   JOIN snapshot_runs AS r USING (snapshot_date)
@@ -46,5 +47,12 @@ SELECT
   END AS weekly_downloads,
   prev_downloads_total IS NULL AS is_first_snapshot,
   COALESCE(downloads_total < prev_downloads_total, FALSE) AS is_negative,
-  last_synced_at
+  last_synced_at,
+  prev_last_synced_at,
+  -- Big Pond refreshes only part of its episodes each Saturday (~1/3 on 2026-11-28).
+  -- FALSE = not refreshed since our previous snapshot, so weekly_downloads is 0 by
+  -- construction (not "no downloads"); the next refresh carries the accumulated count.
+  -- NULL on an episode's first snapshot.
+  CASE WHEN prev_snapshot_date IS NULL THEN NULL
+       ELSE COALESCE(last_synced_at > prev_last_synced_at, FALSE) END AS was_refreshed
 FROM s;
