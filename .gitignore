@@ -6,3 +6,4 @@ venv/
 *.key
 *credentials*.json
 service-account*.json
+.clasprc.json
